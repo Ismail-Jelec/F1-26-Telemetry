@@ -1461,12 +1461,51 @@ public sealed class ControlWindow : Window
         var stack = new StackPanel();
         stack.Children.Add(RowInline("Game to measure", "Leave empty to measure whatever window has focus (your game while you drive).", box));
         stack.Children.Add(chips);
+
+        var metric = new ChoiceChips([("Displayed", "Frames shown on screen"), ("Rendered", "Frames the game rendered")], s.Metric);
+        metric.Changed += v => { s.Metric = v; changed(); };
+        stack.Children.Add(new Border { Height = 1, Background = Theme.B(Theme.Line), Margin = new Thickness(0, 6, 0, 12) });
+        stack.Children.Add(RowStacked("Big number shows", metric));
+
+        _fpsLive = new TextBlock { FontSize = 12, Foreground = Theme.B(Theme.TextColor), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0), FontFamily = new FontFamily("Cascadia Mono, Consolas") };
+        stack.Children.Add(new Border { Height = 1, Background = Theme.B(Theme.Line), Margin = new Thickness(0, 12, 0, 12) });
+        stack.Children.Add(new TextBlock { Text = "Live reading", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Theme.B(Theme.TextColor) });
+        stack.Children.Add(_fpsLive);
+        UpdateFpsLive();
         return Card("Source", "Apps drawing frames right now are listed below; click one to lock the counter to it.", stack);
+    }
+
+    private TextBlock? _fpsLive;
+
+    /// <summary>Plain-language readout of what the FPS counter measures right now (updated 4x a second).</summary>
+    private void UpdateFpsLive()
+    {
+        if (_fpsLive == null || !_fpsLive.IsLoaded && _fpsLive.Parent == null) return;
+        var app = (_fps.View as FpsView)?.MeasuredApp;
+        if (!_fpsMonitor.IsRunning) { _fpsLive.Text = "PresentMon isn't running (finish Setup and turn on \"Show in game\")."; return; }
+        if (app == null) { _fpsLive.Text = "No game picked yet: click into the game once, or choose an app above."; return; }
+        var st = _fpsMonitor.Stats(app);
+        if (st == null) { _fpsLive.Text = $"Measuring {app}: no frames in the last 2 seconds."; return; }
+
+        string mode = st.PresentMode;
+        string modeHelp =
+            mode.Contains("Independent Flip", StringComparison.OrdinalIgnoreCase) ? "Frames go straight to the screen (best)." :
+            mode.Contains("Composed", StringComparison.OrdinalIgnoreCase) ? "Windows merges the game with other windows before showing it. That adds delay and can drop frames; windows on top of the game (like overlays) often cause it." :
+            mode.Length == 0 ? "" : "";
+        _fpsLive.Text =
+            $"Measuring      {app}\n" +
+            $"Shown on screen {(st.HasDisplayData ? $"{st.DisplayedFps:0} fps" : "n/a")}\n" +
+            $"Game rendered   {st.RenderedFps:0} fps\n" +
+            $"1% low          {st.Low1:0} fps\n" +
+            $"Present mode    {(mode.Length > 0 ? mode : "unknown")}\n" +
+            $"Swap chains     {st.SwapChains}" +
+            (modeHelp.Length > 0 ? $"\n\n{modeHelp}" : "");
     }
 
     private void UpdateStatus()
     {
         EnsureFpsMonitor();
+        if (_fpsLive != null && IsVisible && WindowState != WindowState.Minimized) UpdateFpsLive();
         bool live;
         string text;
         long packets;

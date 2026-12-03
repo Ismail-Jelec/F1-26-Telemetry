@@ -21,7 +21,7 @@ public sealed class FpsMonitor : IDisposable
     private readonly object _sync = new();
     /// <summary>One presented frame: when it arrived, time since the previous present, time since the
     /// previous frame that actually reached the screen (NaN if this one never did), and its swap chain.</summary>
-    private readonly record struct Frame(long Tick, double PresentMs, double DisplayMs, string SwapChain);
+    private readonly record struct Frame(long Tick, double PresentMs, double DisplayMs, string SwapChain, string PresentMode);
 
     private readonly Dictionary<string, Queue<Frame>> _frames = new(StringComparer.OrdinalIgnoreCase);
     private Process? _process;
@@ -149,7 +149,7 @@ public sealed class FpsMonitor : IDisposable
 
     private void ReadOutput(Process p)
     {
-        int appCol = -1, presentCol = -1, displayCol = -1, swapCol = -1;
+        int appCol = -1, presentCol = -1, displayCol = -1, swapCol = -1, modeCol = -1;
         string? line;
         static int Find(string[] cols, params string[] names)
         {
@@ -175,6 +175,7 @@ public sealed class FpsMonitor : IDisposable
                     presentCol = Find(cols, "MsBetweenPresents", "FrameTime", "MsBetweenAppStart", "MsBetweenSimulationStart");
                     displayCol = Find(cols, "MsBetweenDisplayChange", "DisplayedTime");
                     swapCol = Find(cols, "SwapChainAddress");
+                    modeCol = Find(cols, "PresentMode");
                     if (appCol < 0 || (presentCol < 0 && displayCol < 0))
                     {
                         // Not the header (e.g. a status message): keep it as the last error and keep looking.
@@ -190,12 +191,13 @@ public sealed class FpsMonitor : IDisposable
                 double display = displayCol >= 0 ? Parse(cols[displayCol]) : double.NaN;
                 if (double.IsNaN(present) && double.IsNaN(display)) continue;
                 string swap = swapCol >= 0 ? cols[swapCol] : "";
+                string mode = modeCol >= 0 && modeCol < cols.Length ? cols[modeCol] : "";
 
                 long now = Environment.TickCount64;
                 lock (_sync)
                 {
                     if (!_frames.TryGetValue(cols[appCol], out var q)) _frames[cols[appCol]] = q = new Queue<Frame>();
-                    q.Enqueue(new Frame(now, present, display, swap));
+                    q.Enqueue(new Frame(now, present, display, swap, mode));
                     while (q.Count > 0 && now - q.Peek().Tick > WindowSeconds * 1000) q.Dequeue();
                 }
             }
@@ -212,7 +214,7 @@ public sealed class FpsMonitor : IDisposable
         {
             if (!_frames.TryGetValue(app, out var q)) _frames[app] = q = new Queue<Frame>();
             long t = now - (long)list.Sum();
-            foreach (var ms in list) { t += (long)ms; q.Enqueue(new Frame(Math.Min(t, now), ms, ms, "")); }
+            foreach (var ms in list) { t += (long)ms; q.Enqueue(new Frame(Math.Min(t, now), ms, ms, "", "Hardware: Independent Flip")); }
         }
     }
 
@@ -225,37 +227,43 @@ public sealed class FpsMonitor : IDisposable
                 .OrderByDescending(kv => kv.Value.Count).Select(kv => kv.Key).ToArray();
     }
 
+    /// <summary>Live readings for one app (its busiest swap chain only, so a second UI/launcher chain can't skew it).</summary>
+    public sealed record FpsStats(
+        double DisplayedFps, double RenderedFps, double Low1, double FrameMs, double[] Recent,
+        bool HasDisplayData, string PresentMode, int SwapChains);
+
     /// <summary>
-    /// FPS you actually see (frames that reached the screen) over the last second, the rendered FPS
-    /// (frames the game presented, which can be far higher when frames get dropped), the 1% low over
-    /// the last 10 seconds, the average frame time and recent frame times (ms).
-    /// Only the game's busiest swap chain counts, so a second (e.g. UI or launcher) chain can't double it.
+    /// Displayed FPS = frames that reached the screen; rendered FPS = frames the game presented.
+    /// 1% low and the frame-time graph follow <paramref name="displayed"/> (true) or rendered (false).
     /// </summary>
-    public (double Fps, double Low1, double FrameMs, double[] Recent, double RenderedFps)? Stats(string app)
+    public FpsStats? Stats(string app, bool displayed = true)
     {
         long now = Environment.TickCount64;
         lock (_sync)
         {
             if (!_frames.TryGetValue(app, out var q) || q.Count == 0 || now - q.Last().Tick > 2000) return null;
-            var main = q.GroupBy(f => f.SwapChain).OrderByDescending(g => g.Count()).First().ToArray();
+            var groups = q.Where(f => now - f.Tick <= 2000).GroupBy(f => f.SwapChain).ToArray();
+            if (groups.Length == 0) return null;
+            var mainChain = groups.OrderByDescending(g => g.Count()).First().Key;
+            var main = q.Where(f => f.SwapChain == mainChain).ToArray();
 
-            var presentedLastSecond = main.Where(f => now - f.Tick <= 1000 && !double.IsNaN(f.PresentMs)).Select(f => f.PresentMs).ToArray();
-            double rendered = presentedLastSecond.Length > 0 ? 1000.0 / presentedLastSecond.Average() : double.NaN;
+            static double Fps(IEnumerable<double> ms) { var a = ms.Where(m => !double.IsNaN(m)).ToArray(); return a.Length > 0 ? 1000.0 / a.Average() : double.NaN; }
+            var lastSecond = main.Where(f => now - f.Tick <= 1000).ToArray();
+            double rendered = Fps(lastSecond.Select(f => f.PresentMs));
+            bool hasDisplay = lastSecond.Any(f => !double.IsNaN(f.DisplayMs));
+            double shown = hasDisplay ? Fps(lastSecond.Select(f => f.DisplayMs)) : rendered;
+            if (double.IsNaN(rendered)) rendered = shown;
+            if (double.IsNaN(shown)) return null;
 
-            // Prefer displayed frames; fall back to presents if this PresentMon/game doesn't report them.
-            bool hasDisplay = main.Any(f => !double.IsNaN(f.DisplayMs));
-            double[] Times(IEnumerable<Frame> frames) => frames
-                .Select(f => hasDisplay ? f.DisplayMs : f.PresentMs).Where(ms => !double.IsNaN(ms)).ToArray();
-
-            var lastSecond = Times(main.Where(f => now - f.Tick <= 1000));
-            if (lastSecond.Length == 0) return null;
-            double avg = lastSecond.Average();
-            var all = Times(main);
-            var sorted = all.OrderByDescending(m => m).ToArray();
-            int worst = Math.Max(1, sorted.Length / 100);
-            double low = 1000.0 / sorted.Take(worst).Average();
-            var recent = all.Skip(Math.Max(0, all.Length - 240)).ToArray();
-            return (1000.0 / avg, low, avg, recent, double.IsNaN(rendered) ? 1000.0 / avg : rendered);
+            bool useDisplay = displayed && hasDisplay;
+            var times = main.Select(f => useDisplay ? f.DisplayMs : f.PresentMs).Where(m => !double.IsNaN(m)).ToArray();
+            if (times.Length == 0) return null;
+            var sorted = times.OrderByDescending(m => m).ToArray();
+            double low = 1000.0 / sorted.Take(Math.Max(1, sorted.Length / 100)).Average();
+            double avgMs = 1000.0 / (useDisplay ? shown : rendered);
+            var recent = times.Skip(Math.Max(0, times.Length - 240)).ToArray();
+            string mode = lastSecond.GroupBy(f => f.PresentMode).OrderByDescending(g => g.Count()).Select(g => g.Key).FirstOrDefault() ?? "";
+            return new FpsStats(shown, rendered, low, avgMs, recent, hasDisplay, mode, groups.Length);
         }
     }
 

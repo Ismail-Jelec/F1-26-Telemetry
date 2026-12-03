@@ -894,7 +894,12 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
     private string? _app;
     private double _appCheckedAt = double.MinValue;
     private double _shownFps;
-    private (double Fps, double Low1, double FrameMs, double[] Recent, double RenderedFps)? _stats;
+    private FpsMonitor.FpsStats? _stats;
+
+    private bool UseRendered => s.Metric == "Rendered";
+    /// <summary>The number shown big: displayed (reached the screen) or rendered, per the setting.</summary>
+    private double MainFps(FpsMonitor.FpsStats st) => UseRendered ? st.RenderedFps : st.DisplayedFps;
+    private double OtherFps(FpsMonitor.FpsStats st) => UseRendered ? st.DisplayedFps : st.RenderedFps;
     private string _status = "";
 
     private double Fs => Math.Clamp(s.TextScale, 0.6, 2.0);
@@ -903,8 +908,13 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
     private bool HasRight => s.ShowLow || s.ShowFrameTime || ShowRenderedLine || (s.ShowStatus && _stats == null);
 
     /// <summary>Show "rendered N" when the game renders clearly more frames than reach the screen.</summary>
-    private bool ShowRenderedLine => s.ShowRendered && _stats is { } st && st.RenderedFps > st.Fps * 1.15 && st.RenderedFps - st.Fps > 5;
+    /// <summary>Show the other measurement too when the two clearly differ (frames dropped before the screen).</summary>
+    private bool ShowRenderedLine => s.ShowRendered && _stats is { HasDisplayData: true } st
+        && Math.Abs(st.RenderedFps - st.DisplayedFps) > Math.Max(5, 0.15 * st.DisplayedFps);
     private bool HasMain => s.ShowNumber || HasRight;
+
+    /// <summary>The app currently being measured (for the live readout in the control panel).</summary>
+    public string? MeasuredApp => !string.IsNullOrWhiteSpace(s.TargetApp) ? s.TargetApp.Trim() : _app;
 
     /// <summary>The app being measured: the one you chose, else the focused window (checked twice a second).</summary>
     private string? TargetApp()
@@ -954,7 +964,7 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
     private void Refresh()
     {
         string? app = TargetApp();
-        _stats = app != null ? monitor.Stats(app) : null;
+        _stats = app != null ? monitor.Stats(app, displayed: !UseRendered) : null;
         _status =
             !FpsMonitor.IsDownloaded || !FpsMonitor.HasPermission ? "setup needed" :
             !monitor.IsRunning ? "not running" :
@@ -981,7 +991,7 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
 
         if (Tiles)
         {
-            double fpsNow = _stats?.Fps ?? 0;
+            double fpsNow = _stats is { } cur ? MainFps(cur) : 0;
             string tileHex = _stats == null ? s.TextColor : fpsNow >= s.GoodFps ? s.GoodColor : fpsNow >= s.OkFps ? s.OkColor : s.BadColor;
             DrawTile(dc, TileRect(0, y, w, size.Height - y, 3), tileHex);
         }
@@ -992,7 +1002,7 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
             if (_stats is { } st)
             {
                 // Ease the number a little so it's readable instead of flickering every frame.
-                _shownFps = _shownFps <= 0 ? st.Fps : _shownFps + (st.Fps - _shownFps) * 0.15;
+                _shownFps = _shownFps <= 0 ? MainFps(st) : _shownFps + (MainFps(st) - _shownFps) * 0.15;
                 if (s.ShowNumber)
                 {
                     string hex = _shownFps >= s.GoodFps ? s.GoodColor : _shownFps >= s.OkFps ? s.OkColor : s.BadColor;
@@ -1018,7 +1028,7 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
                     ry += lineH;
                 }
                 if (ShowRenderedLine)
-                    DrawText(dc, $"rendered {Math.Round(st.RenderedFps)}", 10 * fs, muted, rx, ry, align);
+                    DrawText(dc, $"{(UseRendered ? "shown" : "rendered")} {Math.Round(OtherFps(st))}", 10 * fs, muted, rx, ry, align);
             }
             else
             {

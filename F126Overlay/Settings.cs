@@ -186,6 +186,8 @@ public sealed class FpsSettings : OverlaySettings
     public bool ShowFrameTime { get; set; } = true;
     /// <summary>Also show the rendered FPS when it's clearly higher than what reaches the screen.</summary>
     public bool ShowRendered { get; set; } = true;
+    /// <summary>"Displayed" = frames that reached the screen, "Rendered" = frames the game presented.</summary>
+    public string Metric { get; set; } = "Displayed";
     public bool ShowGraph { get; set; } = true;
 
     // Colours
