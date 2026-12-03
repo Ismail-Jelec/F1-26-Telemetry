@@ -184,6 +184,8 @@ public sealed class FpsSettings : OverlaySettings
     public bool ShowStatus { get; set; } = true;
     public bool ShowLow { get; set; } = true;
     public bool ShowFrameTime { get; set; } = true;
+    /// <summary>Also show the rendered FPS when it's clearly higher than what reaches the screen.</summary>
+    public bool ShowRendered { get; set; } = true;
     public bool ShowGraph { get; set; } = true;
 
     // Colours
@@ -198,6 +200,8 @@ public sealed class FpsSettings : OverlaySettings
 public sealed class Settings
 {
     public int Port { get; set; } = 20999;
+    /// <summary>Max redraws per second for animating overlays (static ones redraw 10 times a second).</summary>
+    public int OverlayRefreshFps { get; set; } = 30;
     public bool Locked { get; set; }
     // Windows monitor device name, for example \\.\DISPLAY2.
     public string? MonitorDeviceName { get; set; }

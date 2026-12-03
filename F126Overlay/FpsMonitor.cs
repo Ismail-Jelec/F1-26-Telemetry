@@ -19,7 +19,11 @@ public sealed class FpsMonitor : IDisposable
     public static string ExePath => Path.Combine(ToolDir, "PresentMon.exe");
 
     private readonly object _sync = new();
-    private readonly Dictionary<string, Queue<(long Tick, double Ms)>> _frames = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>One presented frame: when it arrived, time since the previous present, time since the
+    /// previous frame that actually reached the screen (NaN if this one never did), and its swap chain.</summary>
+    private readonly record struct Frame(long Tick, double PresentMs, double DisplayMs, string SwapChain);
+
+    private readonly Dictionary<string, Queue<Frame>> _frames = new(StringComparer.OrdinalIgnoreCase);
     private Process? _process;
     private string? _lastError;
 
@@ -145,8 +149,20 @@ public sealed class FpsMonitor : IDisposable
 
     private void ReadOutput(Process p)
     {
-        int appCol = -1, msCol = -1;
+        int appCol = -1, presentCol = -1, displayCol = -1, swapCol = -1;
         string? line;
+        static int Find(string[] cols, params string[] names)
+        {
+            foreach (var name in names)
+            {
+                int i = Array.FindIndex(cols, c => c.Trim().Equals(name, StringComparison.OrdinalIgnoreCase));
+                if (i >= 0) return i;
+            }
+            return -1;
+        }
+        static double Parse(string s) =>
+            double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v) && v > 0 ? v : double.NaN;
+
         try
         {
             while ((line = p.StandardOutput.ReadLine()) != null)
@@ -154,29 +170,32 @@ public sealed class FpsMonitor : IDisposable
                 var cols = line.Split(',');
                 if (appCol < 0)
                 {
-                    // Header row: find the application and the frame-time columns (names differ between versions).
-                    appCol = Array.FindIndex(cols, c => c.Equals("Application", StringComparison.OrdinalIgnoreCase));
-                    foreach (var name in new[] { "MsBetweenPresents", "FrameTime", "MsBetweenAppStart", "MsBetweenSimulationStart", "MsBetweenDisplayChange" })
+                    // Header row: column names differ between PresentMon versions.
+                    appCol = Find(cols, "Application");
+                    presentCol = Find(cols, "MsBetweenPresents", "FrameTime", "MsBetweenAppStart", "MsBetweenSimulationStart");
+                    displayCol = Find(cols, "MsBetweenDisplayChange", "DisplayedTime");
+                    swapCol = Find(cols, "SwapChainAddress");
+                    if (appCol < 0 || (presentCol < 0 && displayCol < 0))
                     {
-                        msCol = Array.FindIndex(cols, c => c.Equals(name, StringComparison.OrdinalIgnoreCase));
-                        if (msCol >= 0) break;
-                    }
-                    if (appCol < 0 || msCol < 0)
-                    {
-                        // Not the header (e.g. a status message): print it as the last error and keep looking.
+                        // Not the header (e.g. a status message): keep it as the last error and keep looking.
                         lock (_sync) _lastError = line.Trim();
                         appCol = -1;
                     }
                     continue;
                 }
-                if (cols.Length <= Math.Max(appCol, msCol)) continue;
-                if (!double.TryParse(cols[msCol], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ms) || ms <= 0) continue;
+                int need = Math.Max(appCol, Math.Max(presentCol, Math.Max(displayCol, swapCol)));
+                if (cols.Length <= need) continue;
+
+                double present = presentCol >= 0 ? Parse(cols[presentCol]) : double.NaN;
+                double display = displayCol >= 0 ? Parse(cols[displayCol]) : double.NaN;
+                if (double.IsNaN(present) && double.IsNaN(display)) continue;
+                string swap = swapCol >= 0 ? cols[swapCol] : "";
 
                 long now = Environment.TickCount64;
                 lock (_sync)
                 {
-                    if (!_frames.TryGetValue(cols[appCol], out var q)) _frames[cols[appCol]] = q = new Queue<(long, double)>();
-                    q.Enqueue((now, ms));
+                    if (!_frames.TryGetValue(cols[appCol], out var q)) _frames[cols[appCol]] = q = new Queue<Frame>();
+                    q.Enqueue(new Frame(now, present, display, swap));
                     while (q.Count > 0 && now - q.Peek().Tick > WindowSeconds * 1000) q.Dequeue();
                 }
             }
@@ -191,9 +210,9 @@ public sealed class FpsMonitor : IDisposable
         var list = frameMs.ToList();
         lock (_sync)
         {
-            if (!_frames.TryGetValue(app, out var q)) _frames[app] = q = new Queue<(long, double)>();
+            if (!_frames.TryGetValue(app, out var q)) _frames[app] = q = new Queue<Frame>();
             long t = now - (long)list.Sum();
-            foreach (var ms in list) { t += (long)ms; q.Enqueue((Math.Min(t, now), ms)); }
+            foreach (var ms in list) { t += (long)ms; q.Enqueue(new Frame(Math.Min(t, now), ms, ms, "")); }
         }
     }
 
@@ -206,22 +225,37 @@ public sealed class FpsMonitor : IDisposable
                 .OrderByDescending(kv => kv.Value.Count).Select(kv => kv.Key).ToArray();
     }
 
-    /// <summary>FPS over the last second, 1% low over the last 10 seconds, and recent frame times (ms).</summary>
-    public (double Fps, double Low1, double FrameMs, double[] Recent)? Stats(string app)
+    /// <summary>
+    /// FPS you actually see (frames that reached the screen) over the last second, the rendered FPS
+    /// (frames the game presented, which can be far higher when frames get dropped), the 1% low over
+    /// the last 10 seconds, the average frame time and recent frame times (ms).
+    /// Only the game's busiest swap chain counts, so a second (e.g. UI or launcher) chain can't double it.
+    /// </summary>
+    public (double Fps, double Low1, double FrameMs, double[] Recent, double RenderedFps)? Stats(string app)
     {
         long now = Environment.TickCount64;
         lock (_sync)
         {
             if (!_frames.TryGetValue(app, out var q) || q.Count == 0 || now - q.Last().Tick > 2000) return null;
-            var all = q.ToArray();
-            var lastSecond = all.Where(f => now - f.Tick <= 1000).Select(f => f.Ms).ToArray();
+            var main = q.GroupBy(f => f.SwapChain).OrderByDescending(g => g.Count()).First().ToArray();
+
+            var presentedLastSecond = main.Where(f => now - f.Tick <= 1000 && !double.IsNaN(f.PresentMs)).Select(f => f.PresentMs).ToArray();
+            double rendered = presentedLastSecond.Length > 0 ? 1000.0 / presentedLastSecond.Average() : double.NaN;
+
+            // Prefer displayed frames; fall back to presents if this PresentMon/game doesn't report them.
+            bool hasDisplay = main.Any(f => !double.IsNaN(f.DisplayMs));
+            double[] Times(IEnumerable<Frame> frames) => frames
+                .Select(f => hasDisplay ? f.DisplayMs : f.PresentMs).Where(ms => !double.IsNaN(ms)).ToArray();
+
+            var lastSecond = Times(main.Where(f => now - f.Tick <= 1000));
             if (lastSecond.Length == 0) return null;
             double avg = lastSecond.Average();
-            var sorted = all.Select(f => f.Ms).OrderByDescending(m => m).ToArray();
+            var all = Times(main);
+            var sorted = all.OrderByDescending(m => m).ToArray();
             int worst = Math.Max(1, sorted.Length / 100);
             double low = 1000.0 / sorted.Take(worst).Average();
-            var recent = all.Skip(Math.Max(0, all.Length - 240)).Select(f => f.Ms).ToArray();
-            return (1000.0 / avg, low, avg, recent);
+            var recent = all.Skip(Math.Max(0, all.Length - 240)).ToArray();
+            return (1000.0 / avg, low, avg, recent, double.IsNaN(rendered) ? 1000.0 / avg : rendered);
         }
     }
 

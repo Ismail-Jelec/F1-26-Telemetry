@@ -763,6 +763,13 @@ public sealed class ControlWindow : Window
 
         page.Children.Add(MonitorCard());
 
+        page.Children.Add(Card("Performance",
+            "Overlays are see-through windows, and Windows copies each one back from the graphics card on every redraw. " +
+            "That costs the game a little time, so panels that aren't changing only redraw 10 times a second. " +
+            "This sets the rate for moving parts (input trace, animations). Lower = smoother game.",
+            RowStacked("Overlay refresh rate", MakeSlider(10, 60, 5, _settings.OverlayRefreshFps, v => $"{v:0} fps",
+                v => { _settings.OverlayRefreshFps = (int)v; RequestSave(); }))));
+
         var dataButtons = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
         var folder = new PillButton("Open lap folder");
         folder.Click += () =>
@@ -1298,14 +1305,29 @@ public sealed class ControlWindow : Window
         _saveTimer.Start();
     }
 
+    private readonly Dictionary<object, long> _lastDraw = [];
+
+    /// <summary>True if <paramref name="key"/> hasn't been redrawn for <paramref name="intervalMs"/>.</summary>
+    private bool Due(object key, double intervalMs, long now)
+    {
+        if (_lastDraw.TryGetValue(key, out long last) && now - last < intervalMs) return false;
+        _lastDraw[key] = now;
+        return true;
+    }
+
+    /// <summary>
+    /// Redraws overlays only as often as needed. The overlays are see-through windows, and Windows has
+    /// to copy each one back from the graphics card on every redraw, which costs the game frame time.
+    /// Animating overlays redraw at the overlay refresh rate; static ones 10 times a second.
+    /// </summary>
     private void OnFrame(object? sender, EventArgs e)
     {
-        if (_lapLog.IsVisible) _lapLog.View.InvalidateVisual();
-        if (_inputs.IsVisible) _inputs.View.InvalidateVisual();
-        if (_limits.IsVisible) _limits.View.InvalidateVisual();
-        if (_tyres.IsVisible) _tyres.View.InvalidateVisual();
-        if (_fps.IsVisible) _fps.View.InvalidateVisual();
-        if (WindowState != WindowState.Minimized)
+        long now = Environment.TickCount64;
+        double fast = 1000.0 / Math.Clamp(_settings.OverlayRefreshFps, 10, 144);
+        foreach (var o in AllOverlays)
+            if (o.IsVisible && Due(o, o.View.NeedsFastRefresh ? fast : 100, now)) o.View.InvalidateVisual();
+
+        if (WindowState != WindowState.Minimized && IsVisible && Due(_previews, 50, now))
             foreach (var p in _previews) { p.InvalidateMeasure(); p.InvalidateVisual(); }
     }
 
@@ -1335,6 +1357,7 @@ public sealed class ControlWindow : Window
                     RowInline("\"FPS\" label", null, Switch(s.ShowLabel, on => { s.ShowLabel = on; C(); })),
                     RowInline("1% low", "Average of your slowest 1% of frames over the last 10 seconds: shows stutter", Switch(s.ShowLow, on => { s.ShowLow = on; C(); })),
                     RowInline("Frame time", "Milliseconds per frame", Switch(s.ShowFrameTime, on => { s.ShowFrameTime = on; C(); })),
+                    RowInline("Rendered FPS", "The big number is frames that reach your screen. When the game renders clearly more than that, this shows it too, which means frames are being dropped.", Switch(s.ShowRendered, on => { s.ShowRendered = on; C(); })),
                     RowInline("Frame time graph", "Spikes are stutters", Switch(s.ShowGraph, on => { s.ShowGraph = on; C(); })),
                     RowInline("Status text", "\"waiting for game\" / \"setup needed\" when there's no reading", Switch(s.ShowStatus, on => { s.ShowStatus = on; C(); }))),
                 Card("Colour thresholds", "The number turns green at or above 'good', yellow at or above 'OK', red below.",

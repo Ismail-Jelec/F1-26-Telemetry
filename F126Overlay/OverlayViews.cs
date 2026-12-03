@@ -22,6 +22,12 @@ public abstract class OverlayView(TelemetryHub hub, OverlaySettings settings) : 
     protected double InnerRadius => Math.Clamp(_base.CornerRadius * 0.5, 0, 10);
 
     protected abstract Size ContentSize { get; }
+
+    /// <summary>
+    /// True while something moves (animation, scrolling trace, pulsing outline): the overlay is then
+    /// redrawn at the full overlay refresh rate; otherwise a few times a second is enough.
+    /// </summary>
+    public virtual bool NeedsFastRefresh => Unlocked;
     protected override Size MeasureOverride(Size availableSize) => ContentSize;
 
     /// <summary>Name used in settings for the bundled 7-segment font (DSEG7 Classic, SIL Open Font License).</summary>
@@ -377,6 +383,8 @@ public sealed class LapLogView(TelemetryHub hub, LapLogSettings s) : OverlayView
 
     private bool _primed;
 
+    public override bool NeedsFastRefresh => base.NeedsFastRefresh || Now - _newLapAt < 1.7 || Now - _pbFlashAt < 1.3 || Now - _sbFlashAt < 1.3;
+
     private void DetectChanges(int count, LapRecord[] newestFirst, uint pb, uint sb)
     {
         if (!_primed)
@@ -432,6 +440,8 @@ public sealed class InputsView(TelemetryHub hub, InputsSettings s) : OverlayView
     private readonly float[] _thr = new float[TelemetryHub.TraceLength];
     private readonly float[] _brk = new float[TelemetryHub.TraceLength];
     private double _thrSmooth, _brkSmooth;
+
+    public override bool NeedsFastRefresh => true; // trace scrolls and pedal bars move
 
     private double H => Math.Round(Math.Clamp(s.Height, 40, 140));
     private double GearW => s.ShowGear || s.ShowSpeed ? Math.Round(H * 0.85) : 0;
@@ -584,6 +594,8 @@ public sealed class TrackLimitsView(TelemetryHub hub, TrackLimitsSettings s) : O
     private int _seenWarnings = -1;
     private double _flashAt = double.MinValue;
 
+    public override bool NeedsFastRefresh => base.NeedsFastRefresh || Now - _flashAt < 1.6;
+
     private double W => Math.Round(Math.Clamp(s.Width, 150, 360));
     private double Fs => Math.Clamp(s.TextScale, 0.6, 1.8);
     private double TitleH => Math.Round(24 * Fs);
@@ -694,6 +706,9 @@ public sealed class TrackLimitsView(TelemetryHub hub, TrackLimitsSettings s) : O
 /// <summary>Tyre strategy: current tyre and wear, weather + forecast, optimal tyre now, and the next stop.</summary>
 public sealed class TyreStrategyView(TelemetryHub hub, TyreStrategySettings s) : OverlayView(hub, s)
 {
+    private bool _pulsing;
+    public override bool NeedsFastRefresh => base.NeedsFastRefresh || _pulsing;
+
     private double W => Math.Round(Math.Clamp(s.Width, 230, 420));
     private double Fs => Math.Clamp(s.TextScale, 0.6, 1.8);
     private double H(double h) => Math.Round(h * Fs);
@@ -710,6 +725,7 @@ public sealed class TyreStrategyView(TelemetryHub hub, TyreStrategySettings s) :
     {
         TyreAdvice a;
         lock (Hub.Sync) a = TyreAdvisor.Advise(Hub, Math.Clamp(s.PitWearThreshold, 30, 95));
+        _pulsing = false;
 
         var size = ContentSize;
         double w = W, fs = Fs, y = 0;
@@ -822,6 +838,7 @@ public sealed class TyreStrategyView(TelemetryHub hub, TyreStrategySettings s) :
             SectionTile(dc, TileRect(0, y, w, h, 3), a.ChangeNow && a.HasData ? s.AlertColor : CompoundHex(a.OptimalNowVisual));
             if (a.ChangeNow && a.HasData)
             {
+                _pulsing = s.PulseOnChange;
                 double alpha = s.PulseOnChange ? 0.18 + 0.14 * Math.Sin(Now * 5) : 0.25;
                 var pulse = Tiles ? TileRect(0, y, w, h, 3) : new Rect(0, y + 1, w, h - 1);
                 double pr = Tiles ? Math.Max(4, s.CornerRadius) : 0;
@@ -877,13 +894,16 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
     private string? _app;
     private double _appCheckedAt = double.MinValue;
     private double _shownFps;
-    private (double Fps, double Low1, double FrameMs, double[] Recent)? _stats;
+    private (double Fps, double Low1, double FrameMs, double[] Recent, double RenderedFps)? _stats;
     private string _status = "";
 
     private double Fs => Math.Clamp(s.TextScale, 0.6, 2.0);
     private double MainH => Math.Round(54 * Fs);
     private double GraphH => Math.Round(30 * Fs);
-    private bool HasRight => s.ShowLow || s.ShowFrameTime || (s.ShowStatus && _stats == null);
+    private bool HasRight => s.ShowLow || s.ShowFrameTime || ShowRenderedLine || (s.ShowStatus && _stats == null);
+
+    /// <summary>Show "rendered N" when the game renders clearly more frames than reach the screen.</summary>
+    private bool ShowRenderedLine => s.ShowRendered && _stats is { } st && st.RenderedFps > st.Fps * 1.15 && st.RenderedFps - st.Fps > 5;
     private bool HasMain => s.ShowNumber || HasRight;
 
     /// <summary>The app being measured: the one you chose, else the focused window (checked twice a second).</summary>
@@ -910,6 +930,7 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
             {
                 if (s.ShowLow) w = Math.Max(w, Text("1% 000", 11 * Fs, Brushes.White, heavy: true, numeric: true).Width);
                 if (s.ShowFrameTime) w = Math.Max(w, Text("00.0 ms", 11 * Fs, Brushes.White, numeric: true).Width);
+                if (ShowRenderedLine) w = Math.Max(w, Text("rendered 000", 10 * Fs, Brushes.White).Width);
             }
             else if (s.ShowStatus) w = Text(_status, 10 * Fs, Brushes.White).Width;
             return w;
@@ -981,15 +1002,23 @@ public sealed class FpsView(TelemetryHub hub, FpsSettings s, FpsMonitor monitor)
 
                 double rx = s.ShowNumber ? w - Pad : Pad;
                 var align = s.ShowNumber ? TextAlignment.Right : TextAlignment.Left;
-                double ry = s.ShowLow && s.ShowFrameTime ? cy - 8 * fs : cy;
+                // Up to three small lines on the right, centred as a group.
+                int lines = (s.ShowLow ? 1 : 0) + (s.ShowFrameTime ? 1 : 0) + (ShowRenderedLine ? 1 : 0);
+                double lineH = (lines == 3 ? 14 : 16) * fs;
+                double ry = cy - (lines - 1) * lineH / 2;
                 if (s.ShowLow)
                 {
                     string lowHex = st.Low1 >= s.GoodFps ? s.GoodColor : st.Low1 >= s.OkFps ? s.OkColor : s.BadColor;
                     DrawText(dc, $"1% {Math.Round(st.Low1)}", 11 * fs, Theme.Brush(lowHex), rx, ry, align, heavy: true, numeric: true);
-                    ry += 16 * fs;
+                    ry += lineH;
                 }
                 if (s.ShowFrameTime)
+                {
                     DrawText(dc, $"{st.FrameMs:0.0} ms", 11 * fs, muted, rx, ry, align, numeric: true);
+                    ry += lineH;
+                }
+                if (ShowRenderedLine)
+                    DrawText(dc, $"rendered {Math.Round(st.RenderedFps)}", 10 * fs, muted, rx, ry, align);
             }
             else
             {
