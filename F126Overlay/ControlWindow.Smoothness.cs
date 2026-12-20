@@ -219,6 +219,17 @@ public sealed partial class ControlWindow
                          $"smooth {sum.SmoothPercent:0}% of the time · {sum.Stutters} stutters while driving ({sum.BigStutters} big)";
 
         _smCauses.Children.Clear();
+        if (sum.Findings.Length > 0)
+        {
+            _smCauses.Children.Add(new Border { Height = 12 });
+            _smCauses.Children.Add(T("Biggest problems", 14, Orange, bold: true));
+            foreach (var f in sum.Findings)
+            {
+                var t = T("•  " + f, 12.5, Theme.TextColor);
+                t.Margin = new Thickness(0, 6, 0, 0);
+                _smCauses.Children.Add(t);
+            }
+        }
         if (sum.Stutters == 0)
         {
             _smVerdict.Text = "No stutters while driving so far. Keep racing, and check again when it feels bad.";
@@ -234,6 +245,8 @@ public sealed partial class ControlWindow
             _smVerdict.Inlines.Add(new System.Windows.Documents.Run("Fix: " + StutterRecorder.Fix(top.Cause)) { Foreground = Theme.B(Theme.Live) });
 
             _smCauses.Children.Add(new Border { Height = 12 });
+            _smCauses.Children.Add(T("All causes", 14, Theme.TextColor, bold: true));
+            _smCauses.Children.Add(new Border { Height = 6 });
             foreach (var (cause, count) in sum.Causes)
             {
                 double share = (double)count / sum.Stutters;

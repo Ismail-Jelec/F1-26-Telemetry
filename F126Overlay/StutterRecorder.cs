@@ -145,8 +145,14 @@ public sealed class StutterRecorder : IDisposable
     private long _chainWindowStart;
 
     private string _lastMode = "";
-    private long _modeChangedAt = long.MinValue;
+    private long _modeChangedAt = -1_000_000; // "long ago" (long.MinValue overflowed in the subtraction)
     private readonly List<(DateTime Time, string From, string To)> _modeChanges = [];
+    private readonly Dictionary<string, long> _modeFrames = [];
+
+    // Interval between frames reaching the screen (= the refresh rate when FPS is above it).
+    private readonly double[] _displayRing = new double[240];
+    private int _displayCount, _displayHead;
+    private double _displayMedian = double.NaN;
 
     // Burst merging: frames within 300 ms of each other count as one stutter.
     private StutterEvent? _open;
@@ -200,7 +206,7 @@ public sealed class StutterRecorder : IDisposable
     {
         lock (_sync)
         {
-            _events.Clear(); _modeChanges.Clear(); _perTrack.Clear();
+            _events.Clear(); _modeChanges.Clear(); _perTrack.Clear(); _modeFrames.Clear();
             Array.Clear(_histogram);
             _frames = _framesOutOfFocus = 0; _totalMs = 0;
             _secondsTotal = _secondsSmooth = 0;
@@ -276,6 +282,13 @@ public sealed class StutterRecorder : IDisposable
         _frames++;
         _totalMs += ms;
         _histogram[Math.Min(_histogram.Length - 1, (int)(ms * 10))]++;
+        if (inSession && f.PresentMode.Length > 0) _modeFrames[f.PresentMode] = _modeFrames.GetValueOrDefault(f.PresentMode) + 1;
+        if (!double.IsNaN(f.DisplayMs) && f.DisplayMs > 0 && f.DisplayMs < 1000)
+        {
+            _displayRing[_displayHead] = f.DisplayMs;
+            _displayHead = (_displayHead + 1) % _displayRing.Length;
+            if (_displayCount < _displayRing.Length) _displayCount++;
+        }
 
         // Median of recent frames = "normal" for this moment.
         _ring[_ringHead] = ms;
@@ -287,10 +300,19 @@ public sealed class StutterRecorder : IDisposable
             var copy = _ring.Take(_ringCount).ToArray();
             Array.Sort(copy);
             _median = copy[copy.Length / 2];
+            if (_displayCount >= 30)
+            {
+                var d = _displayRing.Take(_displayCount).ToArray();
+                Array.Sort(d);
+                _displayMedian = d[d.Length / 2];
+            }
         }
         if (_ringCount < 60) return; // need a baseline first
 
-        double threshold = Math.Max(10, Math.Max(_median * 2.0, _median + 6));
+        // "Normal" is what you can see: never shorter than one screen refresh. (At 330 fps on a 165 Hz screen,
+        // frames of 6-12 ms are the screen's rhythm, not stutters.)
+        double normal = !double.IsNaN(_displayMedian) ? Math.Max(_median, _displayMedian) : _median;
+        double threshold = Math.Max(12, Math.Max(normal * 2.0, normal + 6));
         bool lateOnScreen = !double.IsNaN(f.DisplayMs) && f.DisplayMs > Math.Max(threshold, 2.5 * _median) && ms < threshold;
         if (ms < threshold && !lateOnScreen)
         {
@@ -375,7 +397,8 @@ public sealed class StutterRecorder : IDisposable
             if (_hub.Session is { } s) { track = Names.Track(s.TrackId); session = Names.Session(s.SessionType); weather = Names.Weather(s.Weather); }
             if (_hub.Lap is { } l) { lap = l.CurrentLapNum; dist = l.LapDistance; }
         }
-        return new StutterEvent(DateTime.Now, worstMs, _median, 1, cause, detail, track, session, lap, dist, weather, inSession, f.PresentMode);
+        double normalMs = !double.IsNaN(_displayMedian) ? Math.Max(_median, _displayMedian) : _median;
+        return new StutterEvent(DateTime.Now, worstMs, normalMs, 1, cause, detail, track, session, lap, dist, weather, inSession, f.PresentMode);
     }
 
     private static string Short(string mode) => mode.Replace("Hardware: ", "").Replace("Composed: ", "Composed ");
@@ -384,7 +407,7 @@ public sealed class StutterRecorder : IDisposable
 
     public sealed record Summary(
         TimeSpan Recorded, double AvgFps, double Low1Fps, double SmoothPercent, int Stutters, int BigStutters,
-        (StutterCause Cause, int Count)[] Causes, StutterEvent[] Recent, int ModeSwitches);
+        (StutterCause Cause, int Count)[] Causes, StutterEvent[] Recent, int ModeSwitches, string[] Findings);
 
     public Summary GetSummary()
     {
@@ -398,8 +421,35 @@ public sealed class StutterRecorder : IDisposable
                 Low1(),
                 _secondsTotal > 0 ? 100.0 * _secondsSmooth / _secondsTotal : 100,
                 inGame.Length, inGame.Count(e => e.FrameMs >= 33),
-                causes, _events.TakeLast(12).Reverse().ToArray(), _modeChanges.Count);
+                causes, _events.TakeLast(12).Reverse().ToArray(), _modeChanges.Count, Findings());
         }
+    }
+
+    /// <summary>Whole-session problems that matter more than single stutters (call inside the lock).</summary>
+    private string[] Findings()
+    {
+        var list = new List<string>();
+        long modeTotal = _modeFrames.Values.Sum();
+        if (modeTotal > 500)
+        {
+            long composed = _modeFrames.Where(kv => kv.Key.Contains("Composed", StringComparison.OrdinalIgnoreCase)).Sum(kv => kv.Value);
+            double share = 100.0 * composed / modeTotal;
+            if (share >= 20)
+                list.Add($"The game ran in \"Composed\" mode {share:0}% of the time instead of \"Independent Flip\". Windows mixes every frame with the other windows " +
+                         "before showing it: uneven frame pacing and extra delay. Usually caused by a window or overlay on top of the game " +
+                         "(this app's overlays, Discord/Steam/Adrenalin/Xbox overlays, OBS), or the game not being truly fullscreen. " +
+                         "Test: hide all overlays with your wheel button and watch Present mode on the FPS counter page.");
+        }
+        if (_frames > 500 && !double.IsNaN(_displayMedian) && _displayMedian > 0)
+        {
+            double avgFps = 1000.0 * _frames / _totalMs;
+            double screenHz = 1000.0 / _displayMedian;
+            if (avgFps > screenHz * 1.2)
+                list.Add($"FPS isn't capped: the game renders about {avgFps:0} fps but the screen only shows about {screenHz:0}. " +
+                         $"The extra frames are thrown away, frame pacing gets uneven and FreeSync can't work. Cap it a few fps under your refresh rate " +
+                         "(162 for 165 Hz) in the game, or with Radeon Chill / Frame Rate Target Control in Adrenalin.");
+        }
+        return list.ToArray();
     }
 
     private double Low1()
@@ -477,6 +527,21 @@ public sealed class StutterRecorder : IDisposable
         sb.AppendLine($"Stutters while driving: {inGame.Length} ({inGame.Length / minutes:0.0} per minute), {sum.BigStutters} big ones (33 ms or more)");
         sb.AppendLine($"Stutters in menus/loading (ignored): {all.Length - inGame.Length}");
         sb.AppendLine($"Display mode switches: {modes.Length}");
+        sb.AppendLine();
+
+        if (sum.Findings.Length > 0)
+        {
+            sb.AppendLine("BIGGEST PROBLEMS:");
+            foreach (var f in sum.Findings) sb.AppendLine("  * " + f);
+            sb.AppendLine();
+        }
+        lock (_sync)
+        {
+            long total = _modeFrames.Values.Sum();
+            if (total > 0)
+                sb.AppendLine("Display mode while driving: " + string.Join(", ",
+                    _modeFrames.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {100.0 * kv.Value / total:0}%")));
+        }
         sb.AppendLine();
 
         if (inGame.Length > 0)
