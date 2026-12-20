@@ -13,7 +13,7 @@ using Screen = System.Windows.Forms.Screen;
 namespace F126Overlay;
 
 /// <summary>The customisation panel: sidebar navigation, live preview, sub-tabs and live-applied settings.</summary>
-public sealed class ControlWindow : Window
+public sealed partial class ControlWindow : Window
 {
     private static readonly (string Value, string Label)[] FontChoices =
     [
@@ -150,6 +150,7 @@ public sealed class ControlWindow : Window
         _pages.Add((null!, BuildFpsPage, "FPS counter", "Your game's real frame rate, measured with Intel PresentMon"));
         _pages.Add((null!, BuildWheelPage, "Wheel buttons", "Toggle overlays from your wheel while you drive"));
         _pages.Add((null!, BuildThemesPage, "Themes", "One-click looks and rounded corners for all overlays"));
+        _pages.Add((null!, BuildSmoothnessPage, "Smoothness", "Find out why the game stutters: records every hitch and checks your PC"));
         _pages.Add((null!, BuildGeneralPage, "General", "Locking, lap logging, demo data and reset"));
         BuildNav();
 
@@ -242,7 +243,7 @@ public sealed class ControlWindow : Window
 
     private void BuildNav()
     {
-        string[] icons = ["\uE823", "\uE7FC", "\uE7BA", "\uE9CA", "\uEC4A", "\uE765", "\uE790", "\uE713"];
+        string[] icons = ["\uE823", "\uE7FC", "\uE7BA", "\uE9CA", "\uEC4A", "\uE765", "\uE790", "\uE9D9", "\uE713"];
         for (int i = 0; i < _pages.Count; i++)
         {
             int index = i;
@@ -1343,7 +1344,7 @@ public sealed class ControlWindow : Window
     /// <summary>Starts PresentMon while the FPS counter is on (and set up), stops it when it's off.</summary>
     private void EnsureFpsMonitor()
     {
-        bool want = _settings.Fps.Enabled && FpsMonitor.IsDownloaded && FpsMonitor.HasPermission;
+        bool want = (_settings.Fps.Enabled || _settings.StutterRecorder) && FpsMonitor.IsDownloaded && FpsMonitor.HasPermission;
         if (!want) { if (_fpsMonitor.IsRunning) _fpsMonitor.Stop(); return; }
         if (_fpsMonitor.IsRunning || Environment.TickCount64 < _fpsRetryAt) return;
         _fpsRetryAt = Environment.TickCount64 + 10_000; // don't hammer it if it keeps exiting
@@ -1517,6 +1518,7 @@ public sealed class ControlWindow : Window
         _statusTicks++;
         if (_statusTicks % 8 == 0) foreach (var o in AllOverlays) o.EnsureTopmost(); // every 2 s, only acts if needed
         // While you're in the game the panel only refreshes its text once a second.
+        UpdateRecorder();
         if (!IsActive && _statusTicks % 4 != 0) return;
         if (_fpsLive != null && IsVisible && WindowState != WindowState.Minimized) UpdateFpsLive();
         bool live;
@@ -1565,6 +1567,8 @@ public sealed class ControlWindow : Window
         _saveTimer.Stop();
         _demoCts?.Cancel();
         _listener.Stop();
+        SaveSmoothnessReport();
+        _recorderInstance?.Dispose();
         _fpsMonitor.Dispose(); // PresentMon and its Windows tracing session
         foreach (var o in AllOverlays) o.CloseForGood();
         _settings.Save();

@@ -25,6 +25,12 @@ public sealed class FpsMonitor : IDisposable
     /// previous frame that actually reached the screen (NaN if this one never did), and its swap chain.</summary>
     private readonly record struct Frame(long Tick, double PresentMs, double DisplayMs, string SwapChain, string PresentMode);
 
+    /// <summary>One frame as PresentMon reported it, for the stutter recorder.</summary>
+    public readonly record struct FrameSample(long Tick, double PresentMs, double DisplayMs, double GpuBusyMs, double CpuBusyMs, string PresentMode, string SwapChain);
+
+    /// <summary>Raised on PresentMon's reader thread for every frame of every app (keep handlers quick).</summary>
+    public event Action<string, FrameSample>? FrameArrived;
+
     private readonly Dictionary<string, Queue<Frame>> _frames = new(StringComparer.OrdinalIgnoreCase);
     // Stats are recalculated at most 5 times a second; overlays ask far more often than that.
     private readonly Dictionary<(string App, bool Displayed), (long At, FpsStats? Stats)> _cache = [];
@@ -207,13 +213,18 @@ public sealed class FpsMonitor : IDisposable
 
     private void ReadOutput(Process p)
     {
-        int appCol = -1, presentCol = -1, displayCol = -1, swapCol = -1, modeCol = -1;
+        int appCol = -1, presentCol = -1, displayCol = -1, swapCol = -1, modeCol = -1, gpuCol = -1, cpuCol = -1;
         string? line;
         static int Find(string[] cols, params string[] names)
         {
             foreach (var name in names)
             {
-                int i = Array.FindIndex(cols, c => c.Trim().Equals(name, StringComparison.OrdinalIgnoreCase));
+                // Some versions add units to the name, e.g. "GPUBusy(ms)".
+                int i = Array.FindIndex(cols, c =>
+                {
+                    var t = c.Trim();
+                    return t.Equals(name, StringComparison.OrdinalIgnoreCase) || t.StartsWith(name + "(", StringComparison.OrdinalIgnoreCase);
+                });
                 if (i >= 0) return i;
             }
             return -1;
@@ -234,6 +245,8 @@ public sealed class FpsMonitor : IDisposable
                     displayCol = Find(cols, "MsBetweenDisplayChange", "DisplayedTime");
                     swapCol = Find(cols, "SwapChainAddress");
                     modeCol = Find(cols, "PresentMode");
+                    gpuCol = Find(cols, "GPUBusy", "MsGPUActive", "msGPUActive", "GPUTime");
+                    cpuCol = Find(cols, "CPUBusy");
                     if (appCol < 0 || (presentCol < 0 && displayCol < 0))
                     {
                         // Not the header (e.g. a status message): keep it as the last error and keep looking.
@@ -250,6 +263,8 @@ public sealed class FpsMonitor : IDisposable
                 if (double.IsNaN(present) && double.IsNaN(display)) continue;
                 string swap = swapCol >= 0 ? cols[swapCol] : "";
                 string mode = modeCol >= 0 && modeCol < cols.Length ? cols[modeCol] : "";
+                double gpu = gpuCol >= 0 && gpuCol < cols.Length ? Parse(cols[gpuCol]) : double.NaN;
+                double cpu = cpuCol >= 0 && cpuCol < cols.Length ? Parse(cols[cpuCol]) : double.NaN;
 
                 long now = Environment.TickCount64;
                 lock (_sync)
@@ -261,6 +276,7 @@ public sealed class FpsMonitor : IDisposable
                         foreach (var key in _frames.Where(kv => kv.Value.Count == 0 || now - kv.Value.Last().Tick > WindowSeconds * 1000).Select(kv => kv.Key).ToList())
                             _frames.Remove(key);
                 }
+                FrameArrived?.Invoke(cols[appCol], new FrameSample(now, present, display, gpu, cpu, mode, swap));
             }
         }
         catch { /* process ended */ }

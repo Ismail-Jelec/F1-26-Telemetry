@@ -213,6 +213,8 @@ public sealed class Settings
     public TrackLimitsSettings TrackLimits { get; set; } = new();
     public TyreStrategySettings Tyres { get; set; } = new();
     public FpsSettings Fps { get; set; } = new();
+    /// <summary>Records every stutter while the game runs (needs the FPS counter's PresentMon setup).</summary>
+    public bool StutterRecorder { get; set; }
 
     /// <summary>Wheel/controller button flag per action key (0 = not bound). Default: UDP Action 1 switches limits/tyres.</summary>
     public Dictionary<string, uint> WheelButtons { get; set; } = new() { ["swap"] = 0x00100000, ["all"] = 0x00200000 };
@@ -256,6 +258,9 @@ public sealed class Settings
         }
         catch { /* not fatal */ }
     }
+
+    public static string SmoothnessDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "F126Telemetry", "smoothness");
 
     public static string LapLogDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "F126Telemetry", "laps");
