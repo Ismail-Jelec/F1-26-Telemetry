@@ -15,6 +15,7 @@ namespace F126Overlay;
 public sealed class OverlayWindow : Window
 {
     private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TOPMOST = 0x8;
     private const int WS_EX_TRANSPARENT = 0x20;
     private const int WS_EX_TOOLWINDOW = 0x80;
     private const int WS_EX_LAYERED = 0x80000;
@@ -22,6 +23,9 @@ public sealed class OverlayWindow : Window
 
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
+    private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200;
 
     private readonly OverlaySettings _settings;
     private readonly OverlayView _view;
@@ -67,11 +71,18 @@ public sealed class OverlayWindow : Window
             _settings.Position = [Left, Top];
             _save();
         };
+    }
 
-        // Some games grab the top spot; re-assert it now and then.
-        var keepOnTop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        keepOnTop.Tick += (_, _) => { if (IsVisible) { Topmost = false; Topmost = true; } };
-        keepOnTop.Start();
+    /// <summary>
+    /// Makes sure the overlay is still above the game, without touching the window order when it already is.
+    /// (Flipping Topmost off and on, as before, rebuilt the desktop's window stack every time, so Windows
+    /// re-composed the screen and the game could drop out of its fast fullscreen mode: a hitch every time.)
+    /// </summary>
+    public void EnsureTopmost()
+    {
+        if (_hwnd == IntPtr.Zero || !IsVisible) return;
+        if ((GetWindowLong(_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) return;
+        SetWindowPos(_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
 
@@ -129,6 +140,14 @@ public sealed class OverlayWindow : Window
     }
 
     public OverlaySettings Settings => _settings;
+
+    /// <summary>Closes the window for good (on exit), cancelling any fade still running.</summary>
+    public void CloseForGood()
+    {
+        ++_fadeToken;
+        BeginAnimation(OpacityProperty, null);
+        Close();
+    }
 
     public void ResetPosition() => ResetPosition(_defaultPos, remember: false);
 

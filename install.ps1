@@ -22,6 +22,12 @@ if ($running) {
     $running | Stop-Process -Force
     Start-Sleep -Milliseconds 800
 }
+# Force-closing skips the app's own clean-up, so also stop its FPS helper and the
+# Windows tracing session it uses (otherwise that session keeps running until a reboot).
+Get-Process PresentMon -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -like "$env:LOCALAPPDATA\F126Overlay\*" } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+try { & logman.exe stop F126Overlay -ets *> $null } catch { }
 
 Write-Host "Building (this takes a moment)..."
 dotnet publish $project -c Release -r win-x64 --self-contained false `

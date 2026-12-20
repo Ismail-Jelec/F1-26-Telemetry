@@ -14,6 +14,8 @@ public sealed class FpsMonitor : IDisposable
 {
     private const string PerformanceLogUsersSid = "S-1-5-32-559";
     private const double WindowSeconds = 10;
+    /// <summary>Name of the Windows event-tracing session PresentMon opens for us.</summary>
+    public const string SessionName = "F126Overlay";
 
     public static string ToolDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "F126Overlay", "tools");
     public static string ExePath => Path.Combine(ToolDir, "PresentMon.exe");
@@ -24,6 +26,9 @@ public sealed class FpsMonitor : IDisposable
     private readonly record struct Frame(long Tick, double PresentMs, double DisplayMs, string SwapChain, string PresentMode);
 
     private readonly Dictionary<string, Queue<Frame>> _frames = new(StringComparer.OrdinalIgnoreCase);
+    // Stats are recalculated at most 5 times a second; overlays ask far more often than that.
+    private readonly Dictionary<(string App, bool Displayed), (long At, FpsStats? Stats)> _cache = [];
+    private const int CacheMs = 200;
     private Process? _process;
     private string? _lastError;
 
@@ -117,15 +122,19 @@ public sealed class FpsMonitor : IDisposable
         if (!IsDownloaded) return "PresentMon isn't downloaded yet.";
         try
         {
-            var psi = new ProcessStartInfo(ExePath, "--output_stdout --stop_existing_session --session_name F126Overlay")
+            var psi = new ProcessStartInfo(ExePath, $"--output_stdout --stop_existing_session --session_name {SessionName}")
             {
                 UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
             };
             var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
             p.Start();
+            // If this app dies or is force-closed, Windows kills PresentMon with it.
+            ChildProcessJob.Add(p);
+            // The game always wins the CPU over the frame counter.
+            try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* exited already */ }
             _process = p;
-            lock (_sync) _lastError = null;
+            lock (_sync) { _lastError = null; _cache.Clear(); }
 
             _ = Task.Run(() => ReadOutput(p));
             p.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) lock (_sync) _lastError = e.Data.Trim(); };
@@ -138,14 +147,63 @@ public sealed class FpsMonitor : IDisposable
         }
     }
 
+    /// <summary>
+    /// Stops PresentMon AND its event-tracing session. Killing PresentMon alone leaves the session running
+    /// inside Windows (it keeps tracing every frame of every app until you reboot), which costs the game frame time.
+    /// </summary>
     public void Stop()
     {
-        try { if (_process is { HasExited: false } p) p.Kill(); } catch { /* already gone */ }
-        _process?.Dispose();
+        var p = _process;
         _process = null;
+        if (p != null)
+        {
+            try { if (!p.HasExited) { p.Kill(); p.WaitForExit(2000); } } catch { /* already gone */ }
+            p.Dispose();
+            StopTraceSession();
+        }
+        lock (_sync) { _frames.Clear(); _cache.Clear(); }
     }
 
     public void Dispose() => Stop();
+
+    /// <summary>
+    /// Clean up after an earlier run that was force-closed (crash, installer, Task Manager):
+    /// stray PresentMon processes of ours and the tracing session they left behind.
+    /// </summary>
+    public static void CleanUpLeftovers()
+    {
+        try
+        {
+            foreach (var p in Process.GetProcessesByName("PresentMon"))
+                using (p)
+                {
+                    try
+                    {
+                        if (string.Equals(p.MainModule?.FileName, ExePath, StringComparison.OrdinalIgnoreCase))
+                        { p.Kill(); p.WaitForExit(2000); }
+                    }
+                    catch { /* not ours or no access */ }
+                }
+        }
+        catch { /* ignore */ }
+        if (IsDownloaded && HasPermission) StopTraceSession();
+    }
+
+    /// <summary>Ends our tracing session in Windows ("logman stop F126Overlay -ets"). Harmless if it isn't running.</summary>
+    public static void StopTraceSession()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("logman.exe", $"stop {SessionName} -ets")
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            using var p = Process.Start(psi);
+            p?.WaitForExit(3000);
+        }
+        catch { /* logman missing or no permission */ }
+    }
 
     private void ReadOutput(Process p)
     {
@@ -199,6 +257,9 @@ public sealed class FpsMonitor : IDisposable
                     if (!_frames.TryGetValue(cols[appCol], out var q)) _frames[cols[appCol]] = q = new Queue<Frame>();
                     q.Enqueue(new Frame(now, present, display, swap, mode));
                     while (q.Count > 0 && now - q.Peek().Tick > WindowSeconds * 1000) q.Dequeue();
+                    if (_frames.Count > 64) // apps that stopped presenting: drop them
+                        foreach (var key in _frames.Where(kv => kv.Value.Count == 0 || now - kv.Value.Last().Tick > WindowSeconds * 1000).Select(kv => kv.Key).ToList())
+                            _frames.Remove(key);
                 }
             }
         }
@@ -215,6 +276,7 @@ public sealed class FpsMonitor : IDisposable
             if (!_frames.TryGetValue(app, out var q)) _frames[app] = q = new Queue<Frame>();
             long t = now - (long)list.Sum();
             foreach (var ms in list) { t += (long)ms; q.Enqueue(new Frame(Math.Min(t, now), ms, ms, "", "Hardware: Independent Flip")); }
+            _cache.Clear();
         }
     }
 
@@ -240,6 +302,17 @@ public sealed class FpsMonitor : IDisposable
     {
         long now = Environment.TickCount64;
         lock (_sync)
+        {
+            if (_cache.TryGetValue((app, displayed), out var hit) && now - hit.At < CacheMs) return hit.Stats;
+            var result = Compute(app, displayed, now);
+            if (_cache.Count > 32) _cache.Clear();
+            _cache[(app, displayed)] = (now, result);
+            return result;
+        }
+    }
+
+    private FpsStats? Compute(string app, bool displayed, long now)
+    {
         {
             if (!_frames.TryGetValue(app, out var q) || q.Count == 0 || now - q.Last().Tick > 2000) return null;
             var groups = q.Where(f => now - f.Tick <= 2000).GroupBy(f => f.SwapChain).ToArray();

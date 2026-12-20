@@ -74,6 +74,9 @@ public sealed class LapLogger(string rootDir)
     public void AddSample(float sessionTime, CarTelemetry t, LapInfo lap, CarStatus? s, CarTelemetry2? t2)
     {
         if (_sessionDir == null || _lapNum < 0 || lap.LapDistance < 0) return;
+        // A real lap is a few thousand samples; this cap stops the buffer growing forever if a lap never ends
+        // (parked on track, paused for ages).
+        if (_samples.Count >= 60_000) return;
 
         var sb = new StringBuilder(160);
         sb.Append(Inv, $"{sessionTime:F3},{lap.LapDistance:F2},{lap.CurrentLapTimeMs},{t.SpeedKph},");

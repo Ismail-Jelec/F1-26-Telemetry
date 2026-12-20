@@ -58,6 +58,11 @@ public sealed class ControlWindow : Window
     private readonly TranslateTransform _toastMove = new(0, 20);
 
     private readonly DispatcherTimer _saveTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
+    // Redraw tick for overlays and previews. A plain timer, not CompositionTarget.Rendering: that one makes
+    // WPF render on every refresh of your monitor (165 times a second) for as long as the app runs.
+    private readonly DispatcherTimer _frameTimer = new(DispatcherPriority.Render);
+    private readonly DispatcherTimer _statusTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private int _statusTicks;
     private StackPanel _navPanel = null!;
     private bool _demoRunning;
     private bool _closing;
@@ -71,7 +76,7 @@ public sealed class ControlWindow : Window
         _startupError = startupError;
 
         Title = "F1 26 Overlay Studio";
-        Width = 920; Height = 760;
+        Width = 880; Height = 720;
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
@@ -99,12 +104,12 @@ public sealed class ControlWindow : Window
         // Window shell
         _root = new Border
         {
-            Margin = new Thickness(20),
+            // No drop shadow: a blur the size of the whole window had to be redrawn (and copied back
+            // from the graphics card) every time anything in the panel changed.
             CornerRadius = new CornerRadius(16),
             Background = Theme.B(Theme.WindowBg),
             BorderBrush = Theme.B(Theme.Line),
             BorderThickness = new Thickness(1),
-            Effect = new DropShadowEffect { BlurRadius = 30, ShadowDepth = 4, Opacity = 0.6, Color = Colors.Black },
             RenderTransformOrigin = new Point(0.5, 0.5),
             RenderTransform = _rootScale,
             Opacity = 0,
@@ -135,7 +140,6 @@ public sealed class ControlWindow : Window
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(220, 0, 0, 22), Child = _toastText, Opacity = 0, IsHitTestVisible = false,
             RenderTransform = _toastMove,
-            Effect = new DropShadowEffect { BlurRadius = 16, ShadowDepth = 2, Opacity = 0.5 },
         };
         overlayGrid.Children.Add(_toast);
 
@@ -179,10 +183,11 @@ public sealed class ControlWindow : Window
 
         hub.ButtonsPressed += flags => Dispatcher.BeginInvoke(new Action(() => OnWheelButtons(flags)));
 
-        CompositionTarget.Rendering += OnFrame;
-        var statusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        statusTimer.Tick += (_, _) => UpdateStatus();
-        statusTimer.Start();
+        _frameTimer.Interval = FrameInterval;
+        _frameTimer.Tick += OnFrame;
+        _frameTimer.Start();
+        _statusTimer.Tick += (_, _) => UpdateStatus();
+        _statusTimer.Start();
         UpdateStatus();
     }
 
@@ -1320,14 +1325,18 @@ public sealed class ControlWindow : Window
     /// to copy each one back from the graphics card on every redraw, which costs the game frame time.
     /// Animating overlays redraw at the overlay refresh rate; static ones 10 times a second.
     /// </summary>
+    private TimeSpan FrameInterval => TimeSpan.FromMilliseconds(1000.0 / Math.Clamp(_settings.OverlayRefreshFps, 10, 60));
+
     private void OnFrame(object? sender, EventArgs e)
     {
+        if (_frameTimer.Interval != FrameInterval) _frameTimer.Interval = FrameInterval; // refresh-rate slider moved
         long now = Environment.TickCount64;
-        double fast = 1000.0 / Math.Clamp(_settings.OverlayRefreshFps, 10, 144);
+        double fast = FrameInterval.TotalMilliseconds - 2;
         foreach (var o in AllOverlays)
             if (o.IsVisible && Due(o, o.View.NeedsFastRefresh ? fast : 100, now)) o.View.InvalidateVisual();
 
-        if (WindowState != WindowState.Minimized && IsVisible && Due(_previews, 50, now))
+        // Previews in this panel: smooth while you're using it, once a second while you're in the game.
+        if (WindowState != WindowState.Minimized && IsVisible && Due(_previews, IsActive ? 50 : 1000, now))
             foreach (var p in _previews) { p.InvalidateMeasure(); p.InvalidateVisual(); }
     }
 
@@ -1505,6 +1514,10 @@ public sealed class ControlWindow : Window
     private void UpdateStatus()
     {
         EnsureFpsMonitor();
+        _statusTicks++;
+        if (_statusTicks % 8 == 0) foreach (var o in AllOverlays) o.EnsureTopmost(); // every 2 s, only acts if needed
+        // While you're in the game the panel only refreshes its text once a second.
+        if (!IsActive && _statusTicks % 4 != 0) return;
         if (_fpsLive != null && IsVisible && WindowState != WindowState.Minimized) UpdateFpsLive();
         bool live;
         string text;
@@ -1521,19 +1534,13 @@ public sealed class ControlWindow : Window
 
         if (_wasLive == live) return;
         _wasLive = live;
+        // A steady dot. (It used to pulse forever, which kept the whole panel redrawing 165 times a second.)
         Anim.ColorTo(_liveDotBrush, live ? Theme.Live : Theme.C("#FFFFA21A"), 300);
-        if (live)
-            _liveDot.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.25, Theme.Ms(800)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase() });
-        else
-        {
-            _liveDot.BeginAnimation(OpacityProperty, null);
-            _liveDot.Opacity = 1;
-        }
     }
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        if (_closing) { CompositionTarget.Rendering -= OnFrame; _fpsMonitor.Stop(); _settings.Save(); return; }
+        if (_closing) { ShutDownEverything(); return; }
 
         // Play a short exit animation first, then close for real.
         e.Cancel = true;
@@ -1548,5 +1555,18 @@ public sealed class ControlWindow : Window
         _root.BeginAnimation(OpacityProperty, fade);
         Anim.To(_rootScale, ScaleTransform.ScaleXProperty, 0.96, 180);
         Anim.To(_rootScale, ScaleTransform.ScaleYProperty, 0.96, 180);
+    }
+
+    /// <summary>Stops every timer, thread and helper process and closes every overlay window.</summary>
+    private void ShutDownEverything()
+    {
+        _frameTimer.Stop();
+        _statusTimer.Stop();
+        _saveTimer.Stop();
+        _demoCts?.Cancel();
+        _listener.Stop();
+        _fpsMonitor.Dispose(); // PresentMon and its Windows tracing session
+        foreach (var o in AllOverlays) o.CloseForGood();
+        _settings.Save();
     }
 }

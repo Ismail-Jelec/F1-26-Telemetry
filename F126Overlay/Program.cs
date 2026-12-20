@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Windows;
 using F126Telemetry;
 
@@ -15,6 +16,21 @@ public static class Program
             return;
         }
 
+        // Only one copy at a time: two copies would fight over the UDP port and keep
+        // restarting each other's PresentMon session.
+        using var single = new Mutex(true, @"Local\F126OverlayStudio", out bool first);
+        if (!first)
+        {
+            MessageBox.Show("F1 26 Overlay Studio is already running.", "F1 26 Overlay Studio");
+            return;
+        }
+
+        // The game always gets the CPU first; the overlays only need a sliver of it.
+        try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* not allowed */ }
+
+        // A previous run that was force-closed may have left PresentMon or its tracing session behind.
+        FpsMonitor.CleanUpLeftovers();
+
         var settings = Settings.Load();
         var logger = settings.LogLaps ? new LapLogger(Settings.LapLogDir) : null;
         var hub = new TelemetryHub(logger);
@@ -27,9 +43,17 @@ public static class Program
             Task.Run(() => DemoSender.Run(settings.Port, cts.Token));
 
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-        app.Run(new ControlWindow(hub, settings, listener, error, cts.Token));
-
-        cts.Cancel();
-        settings.Save();
+        try
+        {
+            app.Run(new ControlWindow(hub, settings, listener, error, cts.Token));
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            settings.Save();
+            // Belt and braces: if the window didn't get to clean up (e.g. a crash), end the tracing session now.
+            FpsMonitor.CleanUpLeftovers();
+        }
     }
 }
